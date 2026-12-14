@@ -1,0 +1,9 @@
+node_modules
+dist
+.env
+.env.local
+__pycache__
+*.tsbuildinfo
+*.log
+*.db
+*.sqlite

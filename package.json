@@ -1,0 +1,21 @@
+{
+  "name": "invoice-reader",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "workspaces": [
+    "client",
+    "server"
+  ],
+  "scripts": {
+    "setup": "node -e \"const fs=require('fs');if(!fs.existsSync('.env')&&fs.existsSync('.env.example'))fs.copyFileSync('.env.example','.env');\" && npm install",
+    "dev": "node main.mjs",
+    "dev:client": "npm --workspace=client run dev",
+    "dev:server": "npm --workspace=server run dev",
+    "dev:additional-api": "python3 -u additional-api/accounting_api.py",
+    "batch": "npm --workspace=server run batch --",
+    "build": "npm --workspace=client run build && npm --workspace=server run typecheck",
+    "test": "npm --workspace=server run test",
+    "start": "node main.mjs --prod"
+  }
+}
