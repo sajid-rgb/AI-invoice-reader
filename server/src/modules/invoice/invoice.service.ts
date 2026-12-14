@@ -1,6 +1,6 @@
 import { GoogleGenAI, type Interactions } from '@google/genai';
 import { env } from '../../config/env.ts';
-import { isTransientError } from '../../shared/errors.ts';
+import { extractReadableErrorMessage, isTransientError } from '../../shared/errors.ts';
 import {
   DOCUMENT_MIME_TYPES,
   normalizeMimeType,
@@ -12,10 +12,12 @@ import type {
 } from '../../shared/types.ts';
 import { getAccountingStatus, postAccountingInvoice } from '../accounting/accounting.service.ts';
 import { invoiceSchema } from './invoice.schema.ts';
+import {
+  reportGeminiOverload,
+  reportGeminiSuccess,
+  withGeminiSlot,
+} from './gemini.gate.ts';
 import { checkDuplicateRisk, verifyAndPrepareInvoice } from './invoice.verify.ts';
-
-// Short-lived in-memory cooldown so consecutive requests skip recently overloaded models immediately
-const modelCooldownUntil = new Map<string, number>();
 
 export interface AnalyzeInvoiceParams {
   file: Express.Multer.File;
@@ -41,17 +43,10 @@ function thinkingLevelForModel(model: string): 'minimal' | 'low' {
   return model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low';
 }
 
-function selectCandidateModels(requestedModel: string, allowFallback: boolean): string[] {
-  if (!allowFallback) {
-    return [requestedModel];
-  }
-  const allCandidates = [
-    requestedModel,
-    ...env.extraction.fallbackChain.filter((m) => m !== requestedModel),
-  ];
-  const now = Date.now();
-  const ready = allCandidates.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
-  return ready.length > 0 ? ready : allCandidates;
+/** The requested model first, then the fallback chain (different models have separate capacity). */
+function modelChain(requestedModel: string, allowFallback: boolean): string[] {
+  if (!allowFallback) return [requestedModel];
+  return [requestedModel, ...env.extraction.fallbackChain.filter((m) => m !== requestedModel)];
 }
 
 function buildInvoiceInput(file: Express.Multer.File, customInstructions: string): Interactions.Content[] {
@@ -104,8 +99,7 @@ function buildInvoiceInput(file: Express.Multer.File, customInstructions: string
 async function callExtractionModel(
   ai: GoogleGenAI,
   model: string,
-  input: Interactions.Content[],
-  allowInternalRetry: boolean
+  input: Interactions.Content[]
 ): Promise<string> {
   const systemInstruction =
     'You extract data from Japanese supplier invoices for an accounts-payable system. Copy Japanese text exactly as printed, never guess numbers, and return valid JSON matching the requested schema.';
@@ -127,13 +121,8 @@ async function callExtractionModel(
     },
     {
       timeout_ms: env.extraction.requestTimeoutMs,
-      retries: allowInternalRetry
-        ? {
-            strategy: 'attempt-count-backoff',
-            maxRetries: 1,
-            backoff: { initialInterval: 400, maxInterval: 800, exponent: 2, maxElapsedTime: 2000 },
-          }
-        : { strategy: 'none' },
+      // No SDK retries: retry and backoff are handled by the shared gate in gemini.gate.ts
+      retries: { strategy: 'none' },
     }
   );
 
@@ -156,47 +145,65 @@ export async function analyzeInvoice({
     ? requestedModelRaw.trim()
     : env.extraction.defaultModel;
 
-  const candidateModels = selectCandidateModels(requestedModel, allowFallback);
   const ai = new GoogleGenAI({ apiKey });
   const input = buildInvoiceInput(file, customInstructions);
 
+  // Free-tier Gemini returns 503 "high demand" / 429 in bursts. Per round: try each model once
+  // (they have separate capacity), switching immediately on a temporary error. If the whole
+  // chain fails, the shared gate slows the server down and we wait with exponential backoff
+  // (or Google's retryDelay) before the next round.
+  const MAX_ROUNDS = 4;
+  const models = modelChain(requestedModel, allowFallback);
   let lastErr: unknown;
-  for (let i = 0; i < candidateModels.length; i++) {
-    const candidateModel = candidateModels[i];
-    const isLastCandidate = i === candidateModels.length - 1;
-    try {
-      // Fail fast on earlier candidates so transient 503s switch immediately without SDK backoff delays
-      const rawJson = await callExtractionModel(ai, candidateModel, input, isLastCandidate);
-      modelCooldownUntil.delete(candidateModel);
-      const extracted = JSON.parse(rawJson) as InvoiceExtraction;
-      const accountingStatus = await getAccountingStatus();
-      const verification = verifyAndPrepareInvoice(
-        extracted,
-        accountingStatus.partners,
-        accountingStatus.invoices
-      );
 
-      return {
-        model: candidateModel,
-        requestedModel,
-        usedFallback: candidateModel !== requestedModel,
-        durationMs: Date.now() - startedAt,
-        fileName: file.originalname,
-        mimeType: normalizeMimeType(file.mimetype),
-        extracted,
-        verification,
-        rawJson,
-      };
-    } catch (err) {
-      lastErr = err;
-      if (!isTransientError(err)) {
-        break;
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    for (const candidateModel of models) {
+      try {
+        const rawJson = await withGeminiSlot(() => callExtractionModel(ai, candidateModel, input));
+        reportGeminiSuccess();
+        const extracted = JSON.parse(rawJson) as InvoiceExtraction;
+        const accountingStatus = await getAccountingStatus();
+        const verification = verifyAndPrepareInvoice(
+          extracted,
+          accountingStatus.partners,
+          accountingStatus.invoices
+        );
+
+        return {
+          model: candidateModel,
+          requestedModel,
+          usedFallback: candidateModel !== requestedModel,
+          durationMs: Date.now() - startedAt,
+          fileName: file.originalname,
+          mimeType: normalizeMimeType(file.mimetype),
+          extracted,
+          verification,
+          rawJson,
+        };
+      } catch (err) {
+        lastErr = err;
+        if (!isTransientError(err)) {
+          // Bad key, bad request, invalid JSON etc. will not fix themselves on retry
+          throw err;
+        }
       }
-      modelCooldownUntil.set(candidateModel, Date.now() + env.extraction.modelCooldownMs);
+    }
+
+    const waitMs = reportGeminiOverload(round, lastErr);
+    if (round < MAX_ROUNDS - 1) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
   }
 
-  throw lastErr;
+  const detail = extractReadableErrorMessage(lastErr, 'Service unavailable');
+  throw Object.assign(
+    new Error(
+      `Gemini is overloaded right now (tried ${models.join(', ')} ${MAX_ROUNDS} times with backoff). ` +
+        `This is a temporary capacity limit on Google's side, common on the free tier. ` +
+        `The batch will retry this invoice automatically; if it still fails, run the batch again in a minute. Last error: ${detail}`
+    ),
+    { status: 503 }
+  );
 }
 
 export interface BatchFileItemResult {

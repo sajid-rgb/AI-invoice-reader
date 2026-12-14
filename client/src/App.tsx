@@ -356,9 +356,15 @@ export default function App() {
     setBatchRunning(true);
     setWorkspaceTab('extracted');
 
-    // Concurrency of 2 prevents rate-limit bursts while keeping batch runs fast
+    // Concurrency of 2 prevents rate-limit bursts while keeping batch runs fast.
+    // The server also throttles all Gemini calls through one shared gate.
     const queue = [...targets];
     const workerCount = Math.min(2, queue.length);
+    // When Gemini is overloaded (HTTP 503/429), put the invoice back at the end of the queue
+    // and try again later instead of failing the batch. Bounded so a real outage still ends.
+    const MAX_REQUEUES = 2;
+    const REQUEUE_DELAY_MS = 15_000;
+    const requeues = new Map<string, number>();
 
     const runWorker = async () => {
       while (queue.length > 0) {
@@ -381,7 +387,10 @@ export default function App() {
           });
           const payload = await response.json();
           if (!response.ok) {
-            throw new Error(payload?.error || `Request failed with status ${response.status}`);
+            throw Object.assign(
+              new Error(payload?.error || `Request failed with status ${response.status}`),
+              { httpStatus: response.status }
+            );
           }
 
           const analysis = payload as InvoiceAnalysisResponse;
@@ -395,6 +404,18 @@ export default function App() {
           }
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Failed to analyze invoice.';
+          const httpStatus = (err as { httpStatus?: number }).httpStatus;
+          const attempts = requeues.get(current.id) ?? 0;
+          if ((httpStatus === 503 || httpStatus === 429) && attempts < MAX_REQUEUES) {
+            requeues.set(current.id, attempts + 1);
+            updateItemById(current.id, {
+              status: 'queued',
+              error: `Gemini is busy. Retrying automatically in ${REQUEUE_DELAY_MS / 1000}s (attempt ${attempts + 2} of ${MAX_REQUEUES + 1}).`,
+            });
+            await new Promise((resolve) => setTimeout(resolve, REQUEUE_DELAY_MS));
+            queue.push(current);
+            continue;
+          }
           updateItemById(current.id, { status: 'error', error: message });
         }
       }

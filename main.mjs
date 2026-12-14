@@ -72,7 +72,19 @@ function prefixStream(stream, label, writeFn) {
   });
 }
 
-function startServices() {
+async function isAccountingApiAlreadyRunning() {
+  const baseUrl = (process.env.ACCOUNTING_API_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(800) });
+    if (!res.ok) return false;
+    const body = await res.json();
+    return Boolean(body?.success && body?.data?.status === 'ok');
+  } catch {
+    return false;
+  }
+}
+
+async function startServices() {
   if (isProd) {
     console.log('Building client bundle for production...');
     const buildRes = spawnSync('npm', ['--workspace=client', 'run', 'build'], {
@@ -84,14 +96,22 @@ function startServices() {
     }
   }
 
-  const services = [
-    {
+  const accountingAlreadyUp = await isAccountingApiAlreadyRunning();
+  const services = [];
+
+  if (accountingAlreadyUp) {
+    console.log('[ADDITIONAL-API] Accounting API already listening on port 8080; reusing existing instance.');
+  } else {
+    services.push({
       label: 'ADDITIONAL-API',
       cmd: 'python3',
       cmdArgs: ['-u', path.join(rootDir, 'additional-api', 'accounting_api.py')],
       cwd: path.join(rootDir, 'additional-api'),
       env: process.env,
-    },
+    });
+  }
+
+  services.push(
     isProd
       ? {
           label: 'SERVER',
@@ -106,8 +126,8 @@ function startServices() {
           cmdArgs: ['--workspace=server', 'run', 'dev'],
           cwd: rootDir,
           env: process.env,
-        },
-  ];
+        }
+  );
 
   if (!isProd) {
     services.push({

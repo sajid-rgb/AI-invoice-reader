@@ -24,7 +24,6 @@ export const env = {
       'gemini-3.5-flash-lite',
     ]),
     fallbackChain: ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'],
-    modelCooldownMs: 60_000,
     requestTimeoutMs: 25_000,
     getApiKey(): string {
       // Server-only key: never use a VITE_ prefix, which Vite would bundle into the browser build.

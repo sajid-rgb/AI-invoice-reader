@@ -113,11 +113,17 @@ What I deliberately did **not** give to AI: the arithmetic, the supplier match, 
 
 - **Cost per invoice** (and what makes it up): ~\$0.001–\$0.004 per 1–2 page invoice using Gemini Flash-class multimodal inference (~1.5k–3k input tokens for PDF/image + prompt, ~400–800 output tokens for structured JSON).
 - **Monthly cost at 1,000 invoices per month**: ~\$1–\$4/month in LLM API usage (negligible compared to accounting staff overtime; hosting a small container adds ~\$10–\$20/month).
-- **Processing time per invoice**: ~2–6 seconds per invoice depending on scan resolution and model load; batch queue runs 2 concurrent workers (~15–35 seconds for 12 invoices).
+- **Processing time per invoice**: ~2–6 seconds per invoice depending on scan resolution and model load; batch queue runs 2 concurrent workers (~15–35 seconds for 12 invoices). When Gemini is overloaded, backoff and requeue can delay an invoice by up to about a minute instead of failing it (see below).
 - **Where this breaks first**:
-  1. Multi-page invoices (>10 pages) or huge high-DPI scans exceeding request timeouts (`25s`) or output token limits.
-  2. Accounting API rate/concurrency limits or upstream Gemini `429`/`503` spikes at month-end if everyone uploads simultaneously.
-  3. Unregistered suppliers or new tax treatments not represented in `GET /partners` / `GET /tax-codes`.
+  1. **Gemini capacity, and this already happened during development.** On the free tier, a batch run failed with `503 gemini-3.5-flash-lite is currently experiencing high demand`. The cause was Google's capacity, not the code, but the first design made it worse. Each request retried on its own, a model that failed was skipped for 60 seconds (so the whole batch piled onto the one model left), and the batch gave up after one pass. The current design has three layers:
+     - **Model fallback per request.** Each model has its own capacity, so on a temporary error (`429`/`5xx`) the request switches to the next model at once. Permanent errors (bad key, bad request) stop immediately, without retrying.
+     - **One shared gate for the whole server** (`server/src/modules/invoice/gemini.gate.ts`). If every model fails, the server drops to one Gemini call at a time and every caller waits for the same pause. The pause is exponential backoff with random jitter (about 1–2 s, then 2–4 s, then 4–8 s, capped at 20 s), or Google's own `retryDelay` when the error includes one. After 3 successes in a row it goes back to 2 parallel calls. This stops parallel requests from making the overload worse.
+     - **Automatic requeue in the batch.** An invoice that still fails with `503`/`429` goes back to the end of the queue, marked "Gemini is busy, retrying automatically", and runs again after 15 s, up to 2 times. Only after that is it marked "Error", and it is retried on the next batch run. An invoice is never lost or posted half-read.
+
+     For production: use the paid tier (much higher limits) and move extraction to a persistent job queue (e.g. Cloud Tasks or BullMQ with Redis). Then an overloaded model only delays invoices, retries survive a server restart, and the queue length can trigger an alert.
+  2. Multi-page invoices (>10 pages) or huge high-DPI scans exceeding request timeouts (`25s`) or output token limits.
+  3. Accounting API concurrency: its duplicate check is not safe when two posts of the same invoice run at the same time (see section 8, item 2).
+  4. Unregistered suppliers or new tax treatments not represented in `GET /partners` / `GET /tax-codes`.
 - **How you would find out if something was registered incorrectly**:
   1. Require monthly reconciliation comparing posted ledger totals (`GET /invoices`) against bank transfer totals and vendor statements.
   2. Store an immutable intake log linking each `accounting_id` to the original file hash, extracted JSON, confidence score, and reviewer edits.
