@@ -4,6 +4,7 @@
 - Submission date (YYYY-MM-DD): 2026-12-14
 - Hours actually spent: 7.5
 - Repository / how to run it: `node main.mjs` (see `README.md`; set `GEMINI_API_KEY` in `.env`)
+- Demo video: https://www.loom.com/share/56339a0892e4437ea11ceff191aa8d90
 
 ## 1. Understanding the request
 
@@ -107,12 +108,12 @@ What I deliberately did **not** give to AI: the arithmetic, the supplier match, 
 | `invoice_09.pdf` | Needs Review — Math Mismatch (`P-1004`, `OSK-26-0128`, ¥147,497)     | Scanned PDF had printed total ¥147,497 vs `134,088 + 13,408 = 147,496`; verification caught the 1-yen discrepancy before hitting `422 AMOUNT_MISMATCH`, and the UI offers **Acknowledge & Submit (¥147,496)** after reviewer confirmation. |
 | `invoice_10.jpg` | Needs Review — Unregistered Supplier (`SSL-2026-0203`, ¥214,280)     | Vendor `新星ロジスティクス株式会社` (`T9090009000909`) is not in `/partners`; surfaced a clear supplier-onboarding message instead of raw `partner_code` validation text, with **Skip for now** to continue through the batch. |
 | `invoice_11.jpg` | Ready (¥125,070, `P-1002`, `SATO-260205`)                            | Scanned JPG extracted cleanly at 100% confidence and matched `P-1002`.                                                                                  |
-| `invoice_12.jpg` | Ready (¥594,000, `P-1005`, `MIT-2026-014`)                           | Handled `△30,000` negative discount line (`450,000 + 120,000 - 30,000 = 540,000`) cleanly at 100% confidence.                                           |
+| `invoice_12.jpg` | Ready (¥594,000, `P-1005`, `MIT-2026-014`)                           | Handled `△30,000` negative discount line (`450,000 + 120,000 - 30,000 = 540,000` subtotal, plus `54,000` 10% tax = `¥594,000` total) cleanly at 100% confidence. |
 
 ## 7. Cost, limits, and risk in production
 
-- **Cost per invoice** (and what makes it up): ~\$0.001–\$0.004 per 1–2 page invoice using Gemini Flash-class multimodal inference (~1.5k–3k input tokens for PDF/image + prompt, ~400–800 output tokens for structured JSON).
-- **Monthly cost at 1,000 invoices per month**: ~\$1–\$4/month in LLM API usage (negligible compared to accounting staff overtime; hosting a small container adds ~\$10–\$20/month).
+- **Cost per invoice** (and what makes it up): ~\$0.006–\$0.012 per 1–2 page invoice on the default `gemini-4-hydrogen` model (\$1.50/1M input tokens, \$7.50/1M output tokens including `low` thinking): ~1,500–3,000 input tokens for the PDF/image + prompt + schema (\$0.0023–\$0.0045) and ~500–1,000 output/thinking tokens for structured JSON (\$0.0038–\$0.0075). Switching to `gemini-3.5-flash-lite` (\$0.30/1M in, \$2.50/1M out) drops this to ~\$0.002–\$0.003 per invoice.
+- **Monthly cost at 1,000 invoices per month**: ~\$6–\$12/month in LLM API usage on `gemini-4-hydrogen` (or ~\$2–\$3.50/month on `gemini-3.5-flash-lite`, and 50% less via the async Batch API), plus ~\$10–\$20/month for a small container host—still negligible compared to accounting staff month-end overtime.
 - **Processing time per invoice**: ~2–6 seconds per invoice depending on scan resolution and model load; batch queue runs 2 concurrent workers (~15–35 seconds for 12 invoices). When Gemini is overloaded, backoff and requeue can delay an invoice by up to about a minute instead of failing it (see below).
 - **Where this breaks first**:
   1. **Gemini capacity, and this already happened during development.** On the free tier, a batch run failed with `503 gemini-3.5-flash-lite is currently experiencing high demand`. The cause was Google's capacity, not the code, but the first design made it worse. Each request retried on its own, a model that failed was skipped for 60 seconds (so the whole batch piled onto the one model left), and the batch gave up after one pass. The current design has three layers:
